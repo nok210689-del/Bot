@@ -579,68 +579,68 @@ async def panel_command(ctx):
 
 
 # ==========================================
-# Discord 봇 자동 실행 및 재연결
+# Discord 봇 실행
 # ==========================================
 
 async def run_discord_bot():
-    retry_count = 0
+    print("[서버] Discord 봇 연결 시도")
 
-    while True:
-        try:
-            print("[서버] Discord 봇 연결 시도")
+    try:
+        await bot.start(
+            TOKEN,
+            reconnect=True,
+        )
 
-            await bot.start(TOKEN)
+        print("[서버] Discord 봇 정상 종료")
 
-            print("[서버] Discord 봇 연결 종료")
-            return
+    except asyncio.CancelledError:
+        print("[서버] Discord 봇 실행 취소")
+        raise
 
-        except asyncio.CancelledError:
-            raise
+    except discord.LoginFailure as e:
+        print(
+            f"[Discord 로그인 실패] {e}"
+        )
 
-        except discord.LoginFailure as e:
-            print(f"[Discord 로그인 실패] {e}")
-            return
+    except discord.HTTPException as e:
+        print(
+            f"[Discord API 오류] "
+            f"상태={e.status} / {e}"
+        )
 
-        except discord.HTTPException as e:
-            retry_count += 1
-
-            if e.status == 429:
-                wait_time = min(
-                    120 * retry_count,
-                    600,
-                )
-
-                print(
-                    f"[Discord 429] 전역 API 제한 발생 "
-                    f"/ {wait_time}초 후 재연결"
-                )
-
-            else:
-                wait_time = 30
-
-                print(
-                    f"[Discord API 오류] {e}"
-                    f" / {wait_time}초 후 재연결"
-                )
-
-        except Exception as e:
-            retry_count += 1
-            wait_time = 30
-
+        if e.status == 429:
             print(
-                f"[Discord 봇 오류] "
-                f"{type(e).__name__}: {e}"
+                "[Discord 429] 전역 API 제한 발생. "
+                "반복 연결을 중단합니다."
             )
 
-            print(
-                f"[재연결 대기] {wait_time}초"
-            )
+    except Exception as e:
+        print(
+            f"[Discord 봇 오류] "
+            f"{type(e).__name__}: {e}"
+        )
 
-        await asyncio.sleep(wait_time)
+    finally:
+        # 봇 실행이 끝나면 HTTP 세션 정리
+        if not bot.is_closed():
+            try:
+                await bot.close()
+
+                print(
+                    "[서버] Discord 봇 세션 정리 완료"
+                )
+
+            except Exception as e:
+                print(
+                    f"[봇 세션 정리 오류] "
+                    f"{type(e).__name__}: {e}"
+                )
+
+        print("[서버] Discord 봇 실행 종료")
 
 
 # ==========================================
-# FastAPI 설정
+# FastAPI 설정 및 봇 종료 관리
 # ==========================================
 
 @asynccontextmanager
@@ -657,23 +657,43 @@ async def lifespan(app: FastAPI):
     finally:
         print("[서버] Discord 봇 종료 중...")
 
+        # 먼저 봇 태스크 취소
+        if not bot_task.done():
+            bot_task.cancel()
+
+        # 봇 태스크의 종료 및 세션 정리 대기
+        results = await asyncio.gather(
+            bot_task,
+            return_exceptions=True,
+        )
+
+        for result in results:
+            if (
+                isinstance(result, Exception)
+                and not isinstance(
+                    result,
+                    asyncio.CancelledError,
+                )
+            ):
+                print(
+                    f"[봇 태스크 종료 오류] "
+                    f"{type(result).__name__}: {result}"
+                )
+
+        # 태스크가 시작되기 전에 취소되는 등의 경우를 대비
         if not bot.is_closed():
             try:
                 await bot.close()
+
+                print(
+                    "[서버] Discord 봇 세션 정리 완료"
+                )
 
             except Exception as e:
                 print(
                     f"[봇 종료 오류] "
                     f"{type(e).__name__}: {e}"
                 )
-
-        if not bot_task.done():
-            bot_task.cancel()
-
-        await asyncio.gather(
-            bot_task,
-            return_exceptions=True,
-        )
 
         print("[서버] Discord 봇 완전 종료 완료")
 
@@ -706,7 +726,10 @@ async def health_check():
     return {"status": "ok"}
 
 
+# ==========================================
 # Discord 봇 실제 연결 상태 확인
+# ==========================================
+
 @app.head("/bot-health")
 @app.get("/bot-health")
 async def bot_health_check():
