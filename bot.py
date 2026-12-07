@@ -199,7 +199,6 @@ async def fetch_invites(guild):
 
     async with invite_api_lock:
 
-        # 429 차단 확인
         if is_invite_api_blocked():
 
             remaining = (
@@ -215,7 +214,6 @@ async def fetch_invites(guild):
 
             return None
 
-        # API 최소 요청 간격 유지
         elapsed = (
             time.monotonic()
             - last_invite_fetch_at
@@ -229,7 +227,6 @@ async def fetch_invites(guild):
         if wait_time > 0:
             await asyncio.sleep(wait_time)
 
-        # 대기 중 차단 여부 재확인
         if is_invite_api_blocked():
             return None
 
@@ -414,7 +411,6 @@ async def on_invite_delete(invite):
 
 async def detect_used_invite(guild, member_id):
 
-    # 초기 초대 캐시가 없으면 잘못된 초대자 기록 방지
     if guild.id not in invite_cache:
 
         print(
@@ -478,7 +474,6 @@ async def detect_used_invite(guild, member_id):
 
             return None
 
-        # 삭제된 초대 확인
         deleted_codes = (
             set(old_invites)
             - set(current_invites)
@@ -619,7 +614,6 @@ async def on_ready():
 
     print("=" * 40)
 
-    # 영구 버튼은 프로세스당 한 번만 등록
     if not views_registered:
 
         bot.add_view(ApplyView())
@@ -641,7 +635,6 @@ async def on_ready():
 
         return
 
-    # 기존 캐시가 있으면 재조회하지 않음
     if guild.id in invite_cache:
 
         print(
@@ -651,10 +644,8 @@ async def on_ready():
 
         return
 
-    # 초기 캐시가 없을 때만 조회
     async with invite_lock:
 
-        # 잠금 대기 중 다른 작업이 캐시를 만들었는지 확인
         if guild.id not in invite_cache:
 
             await refresh_invites(guild)
@@ -754,7 +745,7 @@ async def panel_command(ctx):
 
 
 # ==========================================
-# Discord 봇 실행
+# Discord 봇 실행 및 상세 오류 진단
 # ==========================================
 
 async def run_discord_bot():
@@ -762,6 +753,7 @@ async def run_discord_bot():
     global bot_start_error
 
     print("[서버] Discord 봇 연결 시도")
+    print(f"[Discord.py 버전] {discord.__version__}")
 
     try:
 
@@ -770,44 +762,56 @@ async def run_discord_bot():
             reconnect=True,
         )
 
-        print(
-            "[서버] Discord 봇 정상 종료"
-        )
+        print("[서버] Discord 봇 정상 종료")
 
     except asyncio.CancelledError:
 
-        print(
-            "[서버] Discord 봇 실행 취소"
-        )
-
+        print("[서버] Discord 봇 실행 취소")
         raise
 
     except discord.LoginFailure as e:
 
         bot_start_error = e
 
-        print(
-            f"[Discord 로그인 실패] {e}"
-        )
+        print(f"[Discord 로그인 실패] {e}")
 
     except discord.HTTPException as e:
 
         bot_start_error = e
 
-        print(
-            f"[Discord API 오류] "
-            f"상태={e.status} "
-            f"/ 코드={getattr(e, 'code', None)} "
-            f"/ 내용={e}"
-        )
+        response = getattr(e, "response", None)
+        headers = getattr(response, "headers", {}) or {}
+
+        print("=" * 50)
+        print("[Discord API 상세 오류]")
+        print(f"상태 코드: {e.status}")
+        print(f"Discord 오류 코드: {getattr(e, 'code', None)}")
+        print(f"오류 내용: {getattr(e, 'text', str(e))}")
+
+        if response is not None:
+            print(f"응답 사유: {getattr(response, 'reason', None)}")
+            print(f"요청 주소: {getattr(response, 'url', None)}")
+
+        for key in (
+            "Retry-After",
+            "X-RateLimit-Limit",
+            "X-RateLimit-Remaining",
+            "X-RateLimit-Reset",
+            "X-RateLimit-Scope",
+            "X-RateLimit-Global",
+            "CF-Ray",
+            "Server",
+            "Date",
+        ):
+            value = headers.get(key)
+
+            if value is not None:
+                print(f"{key}: {value}")
+
+        print("=" * 50)
 
         if e.status == 429:
-
-            print(
-                "[Discord 429] 전역 API 제한 또는 "
-                "요청 제한 발생. "
-                "자동 재로그인을 시도하지 않습니다."
-            )
+            print("[Discord 429] 상세 응답 확인 필요")
 
     except Exception as e:
 
@@ -823,12 +827,8 @@ async def run_discord_bot():
         if not bot.is_closed():
 
             try:
-
                 await bot.close()
-
-                print(
-                    "[서버] Discord 봇 세션 정리 완료"
-                )
+                print("[서버] Discord 봇 세션 정리 완료")
 
             except Exception as e:
 
@@ -837,9 +837,7 @@ async def run_discord_bot():
                     f"{type(e).__name__}: {e}"
                 )
 
-        print(
-            "[서버] Discord 봇 실행 종료"
-        )
+        print("[서버] Discord 봇 실행 종료")
 
 
 # ==========================================
@@ -875,11 +873,9 @@ async def lifespan(app: FastAPI):
             "[서버] Discord 봇 종료 중..."
         )
 
-        # 봇 태스크 종료 요청
         if not bot_task.done():
             bot_task.cancel()
 
-        # 종료 및 세션 정리 대기
         results = await asyncio.gather(
             bot_task,
             return_exceptions=True,
@@ -900,7 +896,6 @@ async def lifespan(app: FastAPI):
                     f"{type(result).__name__}: {result}"
                 )
 
-        # 혹시 남은 세션이 있으면 정리
         if not bot.is_closed():
 
             try:
