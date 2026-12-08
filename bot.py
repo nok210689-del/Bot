@@ -1,5 +1,6 @@
 
 import os
+import json
 import asyncio
 import time
 
@@ -60,6 +61,7 @@ INVITE_DEFAULT_BLOCK_TIME = 60.0
 # ==========================================
 
 class ApplyData(BaseModel):
+
     discord_id: str
     nickname: str
     role_type: str
@@ -114,10 +116,186 @@ bot_shutdown_started = False
 
 
 # ==========================================
+# Discord HTTP 오류 상세 진단
+# ==========================================
+
+def log_discord_http_error(e):
+
+    response = getattr(
+        e,
+        "response",
+        None,
+    )
+
+    headers = getattr(
+        response,
+        "headers",
+        {},
+    ) or {}
+
+    body = getattr(
+        e,
+        "text",
+        str(e),
+    )
+
+    print("\n" + "=" * 55)
+    print("[Discord API 상세 진단]")
+
+    print(
+        f"예외 유형: {type(e).__name__}"
+    )
+
+    print(
+        f"HTTP 상태: {getattr(e, 'status', None)}"
+    )
+
+    print(
+        f"Discord 오류 코드: "
+        f"{getattr(e, 'code', None)}"
+    )
+
+    print(
+        f"응답 내용: {body}"
+    )
+
+    if response is not None:
+
+        print(
+            f"응답 사유: "
+            f"{getattr(response, 'reason', None)}"
+        )
+
+        print(
+            f"요청 주소: "
+            f"{getattr(response, 'url', None)}"
+        )
+
+    # 응답 헤더 출력
+    header_names = (
+        "Retry-After",
+        "X-RateLimit-Limit",
+        "X-RateLimit-Remaining",
+        "X-RateLimit-Reset",
+        "X-RateLimit-Reset-After",
+        "X-RateLimit-Bucket",
+        "X-RateLimit-Scope",
+        "X-RateLimit-Global",
+        "CF-Ray",
+        "Server",
+        "Date",
+    )
+
+    print("\n[응답 헤더]")
+
+    for name in header_names:
+
+        value = headers.get(name)
+
+        if value is not None:
+            print(f"{name}: {value}")
+
+    # JSON 응답 분석
+    try:
+
+        data = (
+            body
+            if isinstance(body, dict)
+            else json.loads(body)
+        )
+
+    except (TypeError, ValueError):
+
+        data = {}
+
+    if isinstance(data, dict):
+
+        print("\n[JSON 응답 데이터]")
+
+        for key in (
+            "message",
+            "retry_after",
+            "global",
+            "code",
+        ):
+
+            if key in data:
+                print(f"{key}: {data[key]}")
+
+        retry_after = data.get("retry_after")
+
+        if retry_after is not None:
+
+            print(
+                f"[진단] Discord 재시도 대기 시간: "
+                f"{retry_after}초"
+            )
+
+        global_limit = data.get("global")
+
+        if global_limit is not None:
+
+            print(
+                f"[진단] Global 제한 여부: "
+                f"{global_limit}"
+            )
+
+    # 제한 유형 추정
+    scope = headers.get(
+        "X-RateLimit-Scope"
+    )
+
+    global_header = headers.get(
+        "X-RateLimit-Global"
+    )
+
+    print("\n[제한 유형 판별]")
+
+    if scope == "global" or str(global_header).lower() == "true":
+
+        print(
+            "[진단 결과] Discord 봇의 Global Rate Limit"
+        )
+
+    elif scope == "user":
+
+        print(
+            "[진단 결과] Discord 인증 주체의 Route 제한"
+        )
+
+    elif scope == "shared":
+
+        print(
+            "[진단 결과] Discord 공유 리소스 제한"
+        )
+
+    elif getattr(e, "status", None) == 429:
+
+        print(
+            "[진단 결과] 429 발생. "
+            "응답 헤더만으로 제한 유형 확정 불가"
+        )
+
+    if headers.get("CF-Ray"):
+
+        print(
+            "[Cloudflare] CF-Ray 응답 식별자 확인됨"
+        )
+
+        print(
+            "[주의] CF-Ray 존재만으로 IP 차단이 "
+            "확정되는 것은 아닙니다."
+        )
+
+    print("=" * 55 + "\n")
+
+
+# ==========================================
 # 초대 API 차단 시간 확인
 # ==========================================
 
 def is_invite_api_blocked():
+
     return time.monotonic() < invite_blocked_until
 
 
@@ -133,8 +311,11 @@ def set_invite_api_block(retry_after=None):
         retry_after = INVITE_DEFAULT_BLOCK_TIME
 
     try:
+
         retry_after = float(retry_after)
+
     except (TypeError, ValueError):
+
         retry_after = INVITE_DEFAULT_BLOCK_TIME
 
     retry_after = max(retry_after, 5.0)
@@ -175,18 +356,33 @@ def get_retry_after(error):
         response,
         "headers",
         {},
+    ) or {}
+
+    value = headers.get("Retry-After")
+
+    if value is not None:
+
+        try:
+            return float(value)
+
+        except (TypeError, ValueError):
+            pass
+
+    body = getattr(
+        error,
+        "text",
+        None,
     )
 
-    if headers:
-        value = headers.get("Retry-After")
+    try:
 
-        if value is not None:
-            try:
-                return float(value)
-            except (TypeError, ValueError):
-                pass
+        data = json.loads(body)
 
-    return None
+        return data.get("retry_after")
+
+    except (TypeError, ValueError, AttributeError):
+
+        return None
 
 
 # ==========================================
@@ -243,12 +439,14 @@ async def fetch_invites(guild):
 
             return invites
 
-        except discord.Forbidden:
+        except discord.Forbidden as e:
 
             print(
                 "[초대 조회 오류] "
                 "초대 조회 권한이 없습니다."
             )
+
+            log_discord_http_error(e)
 
         except discord.HTTPException as e:
 
@@ -259,6 +457,8 @@ async def fetch_invites(guild):
                 f"/ 내용={e}"
             )
 
+            log_discord_http_error(e)
+
             if e.status == 429:
 
                 retry_after = get_retry_after(e)
@@ -268,6 +468,7 @@ async def fetch_invites(guild):
                 )
 
         except asyncio.CancelledError:
+
             raise
 
         except Exception as e:
@@ -331,6 +532,7 @@ async def refresh_invites(guild):
 async def on_invite_create(invite):
 
     if invite.guild is None:
+
         print("[초대 생성 오류] 서버 정보 없음")
         return
 
@@ -511,6 +713,7 @@ async def detect_used_invite(guild, member_id):
         )
 
         if attempt < INVITE_MAX_ATTEMPTS - 1:
+
             await asyncio.sleep(
                 INVITE_RETRY_DELAY
             )
@@ -525,7 +728,10 @@ async def detect_used_invite(guild, member_id):
 class ApplyView(discord.ui.View):
 
     def __init__(self):
-        super().__init__(timeout=None)
+
+        super().__init__(
+            timeout=None
+        )
 
     @discord.ui.button(
         label="📝 지원서 작성",
@@ -759,7 +965,7 @@ async def run_discord_bot():
 
         await bot.start(
             TOKEN,
-            reconnect=True,
+            reconnect=False,
         )
 
         print("[서버] Discord 봇 정상 종료")
@@ -773,62 +979,50 @@ async def run_discord_bot():
 
         bot_start_error = e
 
-        print(f"[Discord 로그인 실패] {e}")
+        print("=" * 55)
+        print("[Discord 로그인 실패]")
+        print(f"오류 유형: {type(e).__name__}")
+        print(f"오류 내용: {e}")
+        print("=" * 55)
 
     except discord.HTTPException as e:
 
         bot_start_error = e
 
-        response = getattr(e, "response", None)
-        headers = getattr(response, "headers", {}) or {}
-
-        print("=" * 50)
-        print("[Discord API 상세 오류]")
-        print(f"상태 코드: {e.status}")
-        print(f"Discord 오류 코드: {getattr(e, 'code', None)}")
-        print(f"오류 내용: {getattr(e, 'text', str(e))}")
-
-        if response is not None:
-            print(f"응답 사유: {getattr(response, 'reason', None)}")
-            print(f"요청 주소: {getattr(response, 'url', None)}")
-
-        for key in (
-            "Retry-After",
-            "X-RateLimit-Limit",
-            "X-RateLimit-Remaining",
-            "X-RateLimit-Reset",
-            "X-RateLimit-Scope",
-            "X-RateLimit-Global",
-            "CF-Ray",
-            "Server",
-            "Date",
-        ):
-            value = headers.get(key)
-
-            if value is not None:
-                print(f"{key}: {value}")
-
-        print("=" * 50)
+        log_discord_http_error(e)
 
         if e.status == 429:
-            print("[Discord 429] 상세 응답 확인 필요")
+
+            print(
+                "[Discord 429] "
+                "자동 재로그인을 하지 않습니다."
+            )
 
     except Exception as e:
 
         bot_start_error = e
 
-        print(
-            f"[Discord 봇 오류] "
-            f"{type(e).__name__}: {e}"
-        )
+        print("=" * 55)
+        print("[Discord 봇 실행 예외]")
+        print(f"예외 유형: {type(e).__name__}")
+        print(f"오류 내용: {e}")
+        print("=" * 55)
+
+        import traceback
+
+        traceback.print_exc()
 
     finally:
 
         if not bot.is_closed():
 
             try:
+
                 await bot.close()
-                print("[서버] Discord 봇 세션 정리 완료")
+
+                print(
+                    "[서버] Discord 봇 세션 정리 완료"
+                )
 
             except Exception as e:
 
